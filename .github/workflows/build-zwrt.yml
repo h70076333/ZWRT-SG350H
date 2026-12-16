@@ -3,10 +3,57 @@ name: Build ZWRT Firmware
 on:
   workflow_dispatch:
     inputs:
-      config_file:
-        description: "配置文件路径"
+      device:
+        description: "机型（默认 SG350H）"
         required: true
-        default: "configs/my.config"
+        type: choice
+        default: "star_sg350h"
+        options:
+          - star_sg350h
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          - cmdc_hx5-9salite
+          - zte_f7005mv3
+          - zte_f7005tv3
+          - zte_f7015tv3
+          - zte_f7015uv3b
+          - zte_f7615mv3
+          - zte_f7615mv30
+          - zte_f7615uv3b
+          - zte_g7615
+          - zte_g7615av5
+          - zte_g7615v2
+          - zte_g7715v5
+          - skyworth_sk-d840n
+          - skyworth_sk-d849n-cu
+      with_rtp2httpd:
+        description: "rtp2httpd 组播转单播（带播放器按钮）"
+        type: boolean
+        default: true
+      with_vantage:
+        description: "Vantage 主题 + 仪表盘"
+        type: boolean
+        default: true
+      with_ghboost:
+        description: "ghboost GitHub 访问优化"
+        type: boolean
+        default: true
+      with_zte_features:
+        description: "ZTE 特色：SQM 流控 / 在线升级 / IPTV / Mesh / FTTR"
+        type: boolean
+        default: true
+      with_proxy:
+        description: "代理套件：Prism / DAE / FlowProxy"
+        type: boolean
+        default: false
+      with_extra:
+        description: "扩展：Lumen / AeroWRT 主题 / LXC / 常用官方插件"
+        type: boolean
+        default: false
+      extra_packages:
+        description: "额外包名（逗号分隔，如 luci-app-ksmbd,luci-app-dockerman）"
+        required: false
+        default: ""
       enable_ccache:
         description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
         type: boolean
@@ -58,12 +105,15 @@ jobs:
 
       - name: Clone fxfall/ZWRT (next)
         id: zwrt
+        env:
+          DEVICE: ${{ inputs.device || 'star_sg350h' }}
         run: |
           git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "tag=zwrt-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "device=${DEVICE}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DEVICE}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: Restore ccache & dl cache
@@ -73,61 +123,134 @@ jobs:
           path: |
             zwrt/.ccache
             zwrt/dl
-          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          key: zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-
             zwrt-ccache-
 
       - name: Add custom feeds / plugins
         working-directory: zwrt
+        env:
+          WITH_RTP2HTTPD: ${{ github.event_name != 'workflow_dispatch' || inputs.with_rtp2httpd }}
+          WITH_VANTAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.with_vantage }}
+          WITH_GHBOOST: ${{ github.event_name != 'workflow_dispatch' || inputs.with_ghboost }}
         run: |
-          # rtp2httpd 必须置顶：luci / packages feed 也带同名 luci-app-rtp2httpd / rtp2httpd，
-          # scripts/feeds install -a 对同名包「先到先得」，置顶才会归属 stackia feed，
-          # 从而拿到带「打开播放器页面」按钮的新版页面（之前排障的核心点）。
-          grep -q 'src-git rtp2httpd' feeds.conf.default 2>/dev/null || \
-            sed -i '1i src-git rtp2httpd https://github.com/stackia/rtp2httpd.git' feeds.conf.default
-          # Vantage 主题 + 仪表盘（configs/my.config 里已默认勾选）
-          grep -q 'src-git vantage' feeds.conf.default 2>/dev/null || \
-            echo 'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git' >> feeds.conf.default
-          # ghboost（configs/my.config 里已默认勾选）
-          grep -q 'src-git ghboost' feeds.conf.default 2>/dev/null || \
-            echo 'src-git ghboost https://github.com/wzdddyy/luci-app-ghboost.git' >> feeds.conf.default
+          # rtp2httpd 必须置顶：luci / packages feed 也带同名包，
+          # feeds install -a 对同名包「先到先得」，置顶才归属 stackia feed，
+          # 从而拿到带「打开播放器页面」按钮的新版页面。
+          if [ "${WITH_RTP2HTTPD}" = "true" ]; then
+            grep -q 'src-git rtp2httpd' feeds.conf.default 2>/dev/null || \
+              sed -i '1i src-git rtp2httpd https://github.com/stackia/rtp2httpd.git' feeds.conf.default
+          fi
+          if [ "${WITH_VANTAGE}" = "true" ]; then
+            grep -q 'src-git vantage' feeds.conf.default 2>/dev/null || \
+              echo 'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git' >> feeds.conf.default
+          fi
+          if [ "${WITH_GHBOOST}" = "true" ]; then
+            grep -q 'src-git ghboost' feeds.conf.default 2>/dev/null || \
+              echo 'src-git ghboost https://github.com/wzdddyy/luci-app-ghboost.git' >> feeds.conf.default
+          fi
           cat feeds.conf.default
 
       - name: Update & install feeds
         working-directory: zwrt
         run: |
-          # 上游偶尔改写分支历史导致 feeds.conf.default 里的 ^sha pin 失效
-          # （git 报 "upload-pack: not our ref <sha>"），先按原 pin 拉，失败则去 pin 重试。
+          # 上游偶尔改写分支历史导致 ^sha pin 失效（git 报 "not our ref <sha>"），
+          # 先按原 pin 拉，失败则去 pin 重试。
           if ! ./scripts/feeds update -a; then
             echo "::warning::feeds update 失败，疑似 ^sha pin 失效，去掉 ^sha 后重试"
             sed -i -E 's#^(src-git \S+ https?://\S+\.git)\^[0-9a-f]+#\1#' feeds.conf.default
             ./scripts/feeds update -a
           fi
           ./scripts/feeds install -a
-          # 校验 rtp2httpd 同名包确实归属置顶的 stackia feed（带播放器按钮的新版）
-          link="$(readlink -f package/feeds/rtp2httpd/luci-app-rtp2httpd 2>/dev/null || true)"
-          if [ -n "$link" ]; then
-            echo "[ok] luci-app-rtp2httpd 来源：$link"
-          else
-            echo "::warning::luci-app-rtp2httpd 未从 rtp2httpd feed 安装，检查 feeds.conf.default 首行"
-          fi
 
       - name: Apply .config
         env:
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          DEVICE: ${{ inputs.device || 'star_sg350h' }}
+          WITH_RTP2HTTPD: ${{ github.event_name != 'workflow_dispatch' || inputs.with_rtp2httpd }}
+          WITH_VANTAGE: ${{ github.event_name != 'workflow_dispatch' || inputs.with_vantage }}
+          WITH_GHBOOST: ${{ github.event_name != 'workflow_dispatch' || inputs.with_ghboost }}
+          WITH_ZTE_FEATURES: ${{ github.event_name != 'workflow_dispatch' || inputs.with_zte_features }}
+          WITH_PROXY: ${{ github.event_name != 'workflow_dispatch' || inputs.with_proxy }}
+          WITH_EXTRA: ${{ github.event_name != 'workflow_dispatch' || inputs.with_extra }}
+          EXTRA_PACKAGES: ${{ inputs.extra_packages || '' }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
-          cp "${CONFIG_FILE}" zwrt/.config
+          set -e -o pipefail
+          cp configs/my.config zwrt/.config
+          # 覆盖基础模板里的机型行
+          sed -i "s/CONFIG_TARGET_zte_zx279133_DEVICE_[^=]*=y/CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y/" zwrt/.config
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
           fi
           if [ "${ALL_KMODS}" = "true" ]; then
             echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
           fi
+
+          # add_pkg：无效符号 Kconfig 会自动忽略，故无需逐个校验
+          add_pkg() { echo "CONFIG_PACKAGE_$1=y" >> zwrt/.config; }
+          echo "--- 机型：${DEVICE} ---"
+
+          if [ "${WITH_RTP2HTTPD}" = "true" ]; then
+            echo "--- rtp2httpd（播放器按钮版）---"
+            add_pkg luci-app-rtp2httpd
+            add_pkg luci-i18n-rtp2httpd-zh-cn
+          fi
+          if [ "${WITH_VANTAGE}" = "true" ]; then
+            echo "--- Vantage 主题 + 仪表盘 ---"
+            add_pkg luci-theme-vantage
+            add_pkg luci-i18n-vantage-theme-zh-cn
+            add_pkg luci-app-vantage
+            add_pkg luci-app-vantage-traffic
+            add_pkg luci-app-vantage-aps
+            add_pkg luci-app-vantage-tailscale
+          fi
+          if [ "${WITH_GHBOOST}" = "true" ]; then
+            echo "--- ghboost ---"
+            add_pkg ghboost
+            add_pkg luci-app-ghboost
+          fi
+          if [ "${WITH_ZTE_FEATURES}" = "true" ]; then
+            echo "--- ZTE 特色：SQM / 在线升级 / IPTV / Mesh / FTTR ---"
+            for p in luci-app-zte-sqm luci-app-fwupdate \
+                     luci-app-zte-iptv luci-i18n-zte-iptv-zh-cn \
+                     luci-app-zte-mesh zte-meshd \
+                     luci-app-zte-fttr zte-fttrd; do
+              add_pkg "$p"
+            done
+          fi
+          if [ "${WITH_PROXY}" = "true" ]; then
+            echo "--- 代理套件：Prism / DAE / FlowProxy ---"
+            for p in luci-app-prism dae dae-geoip dae-geosite \
+                     luci-app-flowproxy luci-i18n-flowproxy-zh-cn; do
+              add_pkg "$p"
+            done
+          fi
+          if [ "${WITH_EXTRA}" = "true" ]; then
+            echo "--- 扩展：Lumen / AeroWRT / LXC / 常用官方插件 ---"
+            for p in luci-app-lumen luci-theme-aerowrt luci-app-lxc \
+                     luci-app-ksmbd luci-app-cifs-mount ntfs-3g zram-swap \
+                     luci-app-mwan3 mwan3 \
+                     kmod-usb-net-rtl8152 kmod-usb-net-rndis kmod-usb-net-cdc-ncm \
+                     uqmi umbim; do
+              add_pkg "$p"
+            done
+          fi
+          # 自定义额外包（逗号分隔）
+          if [ -n "${EXTRA_PACKAGES}" ]; then
+            echo "--- 额外包：${EXTRA_PACKAGES} ---"
+            echo "${EXTRA_PACKAGES}" | tr ',' '\n' | while IFS= read -r p; do
+              p="$(echo "$p" | xargs)"
+              [ -n "$p" ] && add_pkg "$p"
+            done
+          fi
+
           cd zwrt
           make defconfig
+          grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 未生效，请检查 DEVICE 名称"; exit 1; }
 
       - name: Download sources
         working-directory: zwrt
@@ -164,8 +287,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.zwrt.outputs.tag }}
-          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          name: "ZWRT ${{ steps.zwrt.outputs.device }} ${{ steps.zwrt.outputs.tag }}"
           body: |
             - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
-            - Config: `${{ inputs.config_file || 'configs/my.config' }}`
+            - Device: `${{ steps.zwrt.outputs.device }}`
+            - rtp2httpd: `${{ inputs.with_rtp2httpd }}` / Vantage: `${{ inputs.with_vantage }}` / ghboost: `${{ inputs.with_ghboost }}`
+            - ZTE features: `${{ inputs.with_zte_features }}` / Proxy: `${{ inputs.with_proxy }}` / Extra: `${{ inputs.with_extra }}`
+            - Extra packages: `${{ inputs.extra_packages }}`
           files: release/*

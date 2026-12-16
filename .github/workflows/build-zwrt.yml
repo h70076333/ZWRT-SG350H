@@ -108,6 +108,22 @@ jobs:
             zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-
             zwrt-ccache-
 
+      # 工具链缓存：只给默认机型 star_sg350h 用，避免多机型各存一份撑满仓库 10GB 配额。
+      # 缓存 staging_dir（交叉编译器/头文件）+ build_dir/host（host 工具）+ build_dir/toolchain-*（工具链中间产物）。
+      # 这些目录不走 ccache，是每次编译里约 37 分钟固定成本的大头；缓存后 make 增量复用，二次编译大幅提速。
+      # key 用源码短 SHA 隔离：同一提交复用；restore-keys 用机型前缀兜底，源码更新也能恢复旧工具链做增量编译。
+      - name: Restore toolchain cache (star_sg350h only)
+        if: ${{ (inputs.device || 'star_sg350h') == 'star_sg350h' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/staging_dir
+            zwrt/build_dir/host
+            zwrt/build_dir/toolchain-*
+          key: zwrt-toolchain-star_sg350h-${{ steps.zwrt.outputs.sha }}
+          restore-keys: |
+            zwrt-toolchain-star_sg350h-
+
       - name: Add custom feeds / plugins
         working-directory: zwrt
         run: |

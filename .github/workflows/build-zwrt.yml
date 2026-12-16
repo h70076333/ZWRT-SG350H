@@ -87,8 +87,11 @@ jobs:
           git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          DISPLAY=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "device=${DEVICE}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "display=${DISPLAY}" >> "$GITHUB_OUTPUT"
           echo "tag=zwrt-${DEVICE}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
@@ -144,16 +147,21 @@ jobs:
         env:
           DEVICE: ${{ inputs.device || 'star_sg350h' }}
           CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          BUILD_DATE: ${{ steps.zwrt.outputs.date }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
           set -e -o pipefail
-          cp "${CONFIG_FILE}" zwrt/.config
+          # 只写入有效配置行，过滤注释与空行：
+          # make defconfig 会 include .config 当 Makefile 解析，CI 的 make/locale 组合
+          # 会把中文注释里的字节误判为续行符，导致 ".config:N: *** missing separator"。
+          # 注释本就对编译无作用，过滤后彻底规避该问题。
+          grep -v '^#' "${CONFIG_FILE}" | grep -v '^[[:space:]]*$' > zwrt/.config
           # 覆盖基础模板里的机型行（my.config 默认 star_sg350h）
           sed -i "s/CONFIG_TARGET_zte_zx279133_DEVICE_[^=]*=y/CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y/" zwrt/.config
-          echo "--- 机型：${DEVICE} ---"
+          echo "--- 机型：${DEVICE}，有效配置 $(wc -l < zwrt/.config) 行 ---"
           if [ "${ENABLE_CCACHE}" = "true" ]; then
-            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+            printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
           fi
           if [ "${ALL_KMODS}" = "true" ]; then
             echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
@@ -162,6 +170,12 @@ jobs:
           make defconfig
           grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
             || { echo "::error::机型 ${DEVICE} 未生效，请检查机型名称"; exit 1; }
+          # 版本号须在 defconfig 之后追加（否则会被 Kconfig 丢弃）。
+          printf 'CONFIG_VERSION_NUMBER="25.12-v4.0-%s"\n' "${BUILD_DATE}" >> .config
+          grep -q '^CONFIG_VERSION_NUMBER="25.12-v4.0-'"${BUILD_DATE}"'"' .config \
+            || { echo "::error::版本号写入 .config 失败"; exit 1; }
+          echo "--- 固件版本号 ---"
+          grep '^CONFIG_VERSION_NUMBER=' .config
 
       - name: Download sources
         working-directory: zwrt
@@ -183,24 +197,230 @@ jobs:
             CCACHE_DIR="$PWD/.ccache" ccache -s || true
           fi
 
+      - name: Verify firmware version in rootfs
+        env:
+          BUILD_DATE: ${{ steps.zwrt.outputs.date }}
+        run: |
+          REL=$(find zwrt/build_dir -maxdepth 8 -path "*/root-*/etc/openwrt_release" 2>/dev/null | head -n 1)
+          if [ -z "${REL}" ]; then
+            echo "::warning::没找到 rootfs 里的 /etc/openwrt_release，跳过版本号自检"
+            exit 0
+          fi
+          echo "--- ${REL} ---"
+          cat "${REL}"
+          if grep -q "25.12-v4.0-${BUILD_DATE}" "${REL}"; then
+            echo "版本号已写入：ImmortalWrt 25.12-v4.0-${BUILD_DATE}（ZWRT v4.0 / ZFP V4.0，LuCI 系统信息里显示的就是这个版本号）"
+          else
+            echo "::error::版本号没进固件，仍是默认值（检查 CONFIG_VERSION_NUMBER 是否被丢弃）"
+            exit 1
+          fi
+
       - name: Collect artifacts
         env:
           ALL_KMODS: ${{ inputs.all_kmods || false }}
+          DEVICE: ${{ steps.zwrt.outputs.device }}
+          BUILD_DATE: ${{ steps.zwrt.outputs.date }}
         run: |
+          set -e
           mkdir -p release
-          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
-          if [ "${ALL_KMODS}" = "true" ] && [ -d zwrt/bin/targets/zte/zx279133/packages ]; then
-            tar -C zwrt/bin/targets/zte/zx279133 -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+          OUT="zwrt/bin/targets/zte/zx279133"
+          # 在机型名后插入编译日期：...-star_sg350h-20261216-squashfs-sysupgrade.bin
+          for f in "${OUT}"/*; do
+            [ -f "${f}" ] || continue
+            base="$(basename "${f}")"
+            case "${base}" in
+              config.buildinfo|*.manifest) cp -v "${f}" release/ ;;
+              *)
+                n="${base/-${DEVICE}/-${DEVICE}-${BUILD_DATE}}"
+                cp -v "${f}" "release/${n}"
+                ;;
+            esac
+          done
+          if [ "${ALL_KMODS}" = "true" ] && [ -d "${OUT}/packages" ]; then
+            tar -C "${OUT}" -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
           fi
-          ls -lh release/
+          cd release
+          sha256sum * > sha256sums
+          ls -lh
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.zwrt.outputs.tag }}
-          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
-          body: |
-            - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
-            - Device: `${{ steps.zwrt.outputs.device }}`
-            - Config: `${{ inputs.config_file || 'configs/my.config' }}`
-          files: release/*
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEVICE: ${{ steps.zwrt.outputs.device }}
+          SHA: ${{ steps.zwrt.outputs.sha }}
+          TAG: ${{ steps.zwrt.outputs.tag }}
+          BUILD_DATE: ${{ steps.zwrt.outputs.date }}
+          DATE_DISPLAY: ${{ steps.zwrt.outputs.display }}
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}/release"
+
+          # 从 manifest 提取实际打进固件的软件包清单
+          MANIFEST_FILE="$(ls *.manifest 2>/dev/null | head -n 1 || true)"
+          if [ -n "${MANIFEST_FILE}" ]; then
+            # manifest 每行 "包名 - 版本"，按空白取第一列才是纯包名。
+            awk -F'[ \t]' 'NF && $1 != "" {print $1}' "${MANIFEST_FILE}" \
+              | sort -u > "${GITHUB_WORKSPACE}/packages.txt"
+            PKG_TOTAL="$(wc -l < "${GITHUB_WORKSPACE}/packages.txt" | tr -d ' ')"
+            PKG_LUCI="$(grep -E '^luci-app-' "${GITHUB_WORKSPACE}/packages.txt" | sed 's/^/- /' || true)"
+            PKG_LUCI_COUNT="$(grep -cE '^luci-app-' "${GITHUB_WORKSPACE}/packages.txt" || true)"
+          else
+            PKG_TOTAL=0
+            PKG_LUCI=""
+            PKG_LUCI_COUNT=0
+          fi
+
+          case "${DEVICE}" in
+            star_sg350h|zte_f7005mv3|zte_zxslc-sr1010|zte_zxslc-sr1010-max|cmdc_hx5-9salite|zte_f7005tv3|zte_f7015tv3|zte_f7015uv3b|skyworth_sk-d840n|skyworth_sk-d849n-cu) WIFI_NOTE="本机型无无线模块，无 WiFi SSID / 密码" ;;
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) WIFI_NOTE="MT7916 Wi-Fi 6（mt76 驱动，随机型 profile 编入）：首次开机在 LuCI「网络 → 无线」设置 SSID / 密码" ;;
+            zte_g7715v5) WIFI_NOTE="Wi-Fi 7（ath12k / QCN9274）；本机型当前仅出 initramfs 镜像" ;;
+            *)           WIFI_NOTE="WiFi 以机型与实际配置为准（首次开机可在 LuCI 中设置）" ;;
+          esac
+
+          NOTES="${GITHUB_WORKSPACE}/release-notes.md"
+          cat > "${NOTES}" <<EOF
+          ## 固件信息
+
+          | 项目 | 内容 |
+          | --- | --- |
+          | 机型 | \`${DEVICE}\` |
+          | 固件版本 | \`ImmortalWrt 25.12-v4.0-${BUILD_DATE}\`（ZWRT v4.0 / ZFP V4.0，next 分支，LuCI 系统信息里显示的就是这个版本号） |
+          | 源码 | \`fxfall/ZWRT@next\`（\`${SHA}\`） |
+          | 配置文件 | \`${CONFIG_FILE}\` |
+          | 编译日期 | ${DATE_DISPLAY} |
+          | 构建记录 | [Actions run #${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |
+
+          ## 默认登录信息
+
+          | 项目 | 默认值 |
+          | --- | --- |
+          | 管理地址 | <http://192.168.1.1> （LAN 口直连电脑访问 LuCI） |
+          | 用户名 | \`root\` |
+          | 登录密码 | **空密码**（首次登录 LuCI 会要求设置新密码，请务必设置） |
+          | WiFi | ${WIFI_NOTE} |
+
+          > 若已改为光猫桥接模式或上级路由分配地址，实际管理 IP 以设备 DHCP 获取结果为准（可在上级路由 DHCP 列表中查）。
+
+          ## 刷机说明
+
+          - \`*-squashfs-sysupgrade.bin\`：常规刷机包（LuCI 系统升级 / sysupgrade）
+          - \`*-initramfs.itb\` / \`*-initramfs-factory.bin\`：内存启动 / 工厂救砖镜像（如本次产出）
+          - 下载后请先核对 \`sha256sums\`，避免文件损坏
+
+          ## ZFP V4.0 自检
+
+          本固件为 ZWRT v4.0（三层硬件加速 + 双 SoC 微码平权）。刷机后可在 SSH 执行
+          \`zwrt-ppu-selftest\` 一键核验各加速域状态（PASS / FAIL / SKIP）；提交 Issue 前请附上其输出。
+          EOF
+
+          # 附加插件说明以 manifest 真实包名为准；has_pkg 对虚拟包 miniupnpd 做别名映射。
+          has_pkg() {
+            local name="$1" real
+            case "$name" in
+              miniupnpd) real="miniupnpd-nftables miniupnpd-iptables" ;;
+              *)         real="$name" ;;
+            esac
+            for r in ${real}; do
+              grep -qx "$r" "${GITHUB_WORKSPACE}/packages.txt" 2>/dev/null && return 0
+            done
+            return 1
+          }
+          EXTRA_NOTE="${GITHUB_WORKSPACE}/extra-plugins.md"
+          : > "${EXTRA_NOTE}"
+
+          {
+            if has_pkg luci-app-zte-sqm; then
+              echo "- **ZTE 硬件 SQM**（内置）：中兴平台硬件流控 QoS，LuCI「网络 → SQM/QoS」，硬件加速不占 CPU"
+            fi
+            if has_pkg luci-app-zte-iptv; then
+              echo "- **ZTE IPTV**（内置）：二层桥接 / 组播代理 / MSD 转单播，LuCI「服务 → ZTE IPTV」"
+            fi
+            if has_pkg luci-app-zte-mesh; then
+              echo "- **ZTE Mesh**（内置）：统一 Wi-Fi Mesh 控制器，zte-meshd 自动带出，LuCI「服务 → ZTE Mesh」"
+            fi
+            if has_pkg luci-app-zte-fttr; then
+              echo "- **ZTE FTTR**（选装）：FTTR 光链路管理，zte-fttrd 自动带出"
+            fi
+            if has_pkg luci-app-ttyd; then
+              echo "- **ttyd**（固定内置）：Web 终端，LuCI「服务 → 终端」，默认端口 7681"
+            fi
+            if has_pkg miniupnpd && has_pkg luci-app-upnp; then
+              echo "- **UPnP**（固定内置，miniupnpd + luci-app-upnp）：服务默认未启动，需在 LuCI「服务 → UPnP」手动开启"
+              echo "  > 注意：UPnP 会让内网设备自动向路由器申请端口映射，安全敏感环境建议不开或只对指定客户端开放"
+            fi
+            if has_pkg rtp2httpd && has_pkg luci-app-rtp2httpd; then
+              echo "- **rtp2httpd**（选装）：IPTV 组播转单播，LuCI「服务 → rtp2httpd」；页面含「播放器 & M3U」页签与「打开播放器页面」入口"
+            fi
+            if has_pkg ghboost && has_pkg luci-app-ghboost; then
+              echo "- **ghboost**（选装）：GitHub 访问优化，LuCI「服务 → 黑猫加速」查看各域名 IP/延迟、启停与日志"
+            fi
+            if has_pkg luci-theme-vantage; then
+              echo "- **Vantage 主题**（选装）：可在 LuCI「系统 → 语言和界面」把主题切成 Vantage"
+            fi
+            if has_pkg luci-app-vantage; then
+              echo "- **Vantage 仪表盘**（选装）：LuCI 首页概览（设备/上联/端口/站点状态）"
+            fi
+            if has_pkg luci-app-vantage-traffic; then
+              echo "- **Vantage 流量页**（选装附加页）：Vantage 主题内实时流量 / 上下行统计视图"
+            fi
+            if has_pkg luci-app-lumen; then
+              echo "- **Lumen 边缘网关**（选装）：LuCI「服务 → Lumen」，内置 DDNS / ACME 证书 / 反向代理 / 端口转发，复用系统 OpenSSL 与 nftables，不加额外端口"
+            fi
+            if has_pkg luci-app-fwupdate; then
+              echo "- **fwupdate**（内置）：固件更新前端，可在 LuCI 内检查并升级固件"
+            fi
+            if has_pkg luci-app-prism; then
+              echo "- **Prism**（选装）：轻量透明代理 + NPU TUN 直通控制器"
+            fi
+            if has_pkg luci-app-flowproxy; then
+              echo "- **FlowProxy**（选装）：流量分流界面"
+            fi
+            if has_pkg luci-app-lxc; then
+              echo "- **LXC 容器**（选装）：LuCI「服务 → LXC 容器」，需自备 rootfs 镜像，建议插 U 盘扩展存储"
+            fi
+            if has_pkg luci-theme-aerowrt; then
+              echo "- **AeroWrt 主题**（选装）：可在 LuCI「系统 → 语言和界面」切换"
+            fi
+          } >> "${EXTRA_NOTE}"
+
+          case "${DEVICE}" in
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) echo "- **WiFi 驱动**：next 主线 mt76（kmod-mt7915e + kmod-mt7916-firmware + wpad-openssl + zte-wlan-caldata，随机型 profile 自动编入），开源方案" >> "${EXTRA_NOTE}" ;;
+            zte_g7715v5) echo "- **WiFi 驱动**：Wi-Fi 7（ath12k + ath12k-firmware-qcn9274 + wpad-openssl，随机型 profile 自动编入）" >> "${EXTRA_NOTE}"
+              echo "- **注意**：G7715V5 当前仅提供 initramfs 内存镜像，无 sysupgrade 刷机包" >> "${EXTRA_NOTE}" ;;
+          esac
+
+          if [ -s "${EXTRA_NOTE}" ]; then
+            {
+              echo ""
+              echo "## 本次编入的附加插件"
+              echo ""
+              cat "${EXTRA_NOTE}"
+            } >> "${NOTES}"
+          fi
+
+          {
+            echo ""
+            echo "## 预装插件与软件包"
+            echo ""
+            echo "本次固件共 ${PKG_TOTAL} 个软件包，其中 LuCI 插件 ${PKG_LUCI_COUNT} 个："
+            echo ""
+            if [ -n "${PKG_LUCI}" ]; then
+              echo "${PKG_LUCI}"
+            else
+              echo "- （无独立 luci-app 插件）"
+            fi
+            echo ""
+            echo "<details><summary>展开完整软件包清单（${PKG_TOTAL} 个）</summary>"
+            echo ""
+            echo '```'
+            cat "${GITHUB_WORKSPACE}/packages.txt"
+            echo '```'
+            echo ""
+            echo "</details>"
+          } >> "${NOTES}"
+
+          gh release create "${TAG}" --target "${GITHUB_SHA}" \
+            --title "ZWRT ${DEVICE} 固件 ${DATE_DISPLAY}" \
+            --notes-file "${NOTES}" \
+            ./*

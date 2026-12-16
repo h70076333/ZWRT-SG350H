@@ -3,6 +3,29 @@ name: Build ZWRT Firmware
 on:
   workflow_dispatch:
     inputs:
+      device:
+        description: "机型（默认 SG350H）"
+        required: true
+        type: choice
+        default: "star_sg350h"
+        options:
+          - star_sg350h
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          - cmdc_hx5-9salite
+          - zte_f7005mv3
+          - zte_f7005tv3
+          - zte_f7015tv3
+          - zte_f7015uv3b
+          - zte_f7615mv3
+          - zte_f7615mv30
+          - zte_f7615uv3b
+          - zte_g7615
+          - zte_g7615av5
+          - zte_g7615v2
+          - zte_g7715v5
+          - skyworth_sk-d840n
+          - skyworth_sk-d849n-cu
       config_file:
         description: "配置文件路径"
         required: true
@@ -58,12 +81,15 @@ jobs:
 
       - name: Clone fxfall/ZWRT (next)
         id: zwrt
+        env:
+          DEVICE: ${{ inputs.device || 'star_sg350h' }}
         run: |
           git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "tag=zwrt-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "device=${DEVICE}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DEVICE}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: Restore ccache & dl cache
@@ -73,9 +99,10 @@ jobs:
           path: |
             zwrt/.ccache
             zwrt/dl
-          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          key: zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-
             zwrt-ccache-
 
       - name: Add custom feeds / plugins
@@ -115,11 +142,16 @@ jobs:
 
       - name: Apply .config
         env:
+          DEVICE: ${{ inputs.device || 'star_sg350h' }}
           CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
+          set -e -o pipefail
           cp "${CONFIG_FILE}" zwrt/.config
+          # 覆盖基础模板里的机型行（my.config 默认 star_sg350h）
+          sed -i "s/CONFIG_TARGET_zte_zx279133_DEVICE_[^=]*=y/CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y/" zwrt/.config
+          echo "--- 机型：${DEVICE} ---"
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
           fi
@@ -128,6 +160,8 @@ jobs:
           fi
           cd zwrt
           make defconfig
+          grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 未生效，请检查机型名称"; exit 1; }
 
       - name: Download sources
         working-directory: zwrt
@@ -167,5 +201,6 @@ jobs:
           name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
           body: |
             - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Device: `${{ steps.zwrt.outputs.device }}`
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
           files: release/*

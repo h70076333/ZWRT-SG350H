@@ -420,6 +420,15 @@ jobs:
             echo "</details>"
           } >> "${NOTES}"
 
+          # 同一天同一源码提交重复编译会撞 tag：同名 Release 先删后建
+          # （原 softprops action 会自动覆盖，gh release create 遇到同名 tag 直接报错）
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "::notice::检测到同名 Release ${TAG}，删除后重建"
+            gh release delete "${TAG}" --yes --cleanup-tag || true
+          fi
+          # release 删掉后 tag 可能仍残留，显式删一次远程 tag 兜底
+          git push origin --delete "refs/tags/${TAG}" >/dev/null 2>&1 || true
+
           gh release create "${TAG}" --target "${GITHUB_SHA}" \
             --title "ZWRT ${DEVICE} 固件 ${DATE_DISPLAY}" \
             --notes-file "${NOTES}" \

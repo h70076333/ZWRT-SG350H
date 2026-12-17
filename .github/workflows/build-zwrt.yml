@@ -169,11 +169,14 @@ jobs:
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
           set -e -o pipefail
-          # 只写入有效配置行，过滤注释与空行：
+          # 只写入有效配置行 + 显式禁用行：
           # make defconfig 会 include .config 当 Makefile 解析，CI 的 make/locale 组合
           # 会把中文注释里的字节误判为续行符，导致 ".config:N: *** missing separator"。
-          # 注释本就对编译无作用，过滤后彻底规避该问题。
-          grep -v '^#' "${CONFIG_FILE}" | grep -v '^[[:space:]]*$' > zwrt/.config
+          # 普通注释对编译无作用，过滤掉彻底规避该问题；但 OpenWrt 的
+          # "# CONFIG_xxx is not set" 是有语义的禁用项，必须保留（否则没法关掉
+          # 默认变体，例如 ip-tiny 与设备自带的 ip-full 冲突）。
+          grep -E '^[^#]|^# CONFIG_[A-Za-z0-9_-]+ is not set$' "${CONFIG_FILE}" \
+            | grep -v '^[[:space:]]*$' > zwrt/.config
           # 与 VIKINGYFY/OpenWRT-CI 同理：启用多机型模式，同一 .config 里逐个勾选
           # CONFIG_TARGET_DEVICE_<target>_<sub>_DEVICE_<机型>=y，一次 make 就会把所选全部机型的固件一起编出来
           # （旧写法 CONFIG_TARGET_<target>_<sub>_DEVICE_xxx 是单选 choice，只能选一个，必须清掉）
@@ -202,6 +205,27 @@ jobs:
             grep -q "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${d}=y" .config \
               || { echo "::error::机型 ${d} 未生效，请检查机型名称"; exit 1; }
           done
+          # 打包前自检 iproute2 变体：ip-full 与 ip-tiny 都 PROVIDE 虚拟包 ip，
+          # 两者同为 =y 时 apk 安装会报冲突（ip-full conflicts ip-tiny[ip=...]），
+          # 导致 package/install 阶段构建失败。ZWRT 各机型 DEVICE_PACKAGES 默认
+          # 用 ip-full，这里守住「只装 ip-full、禁掉 ip-tiny」。
+          if grep -q '^CONFIG_PACKAGE_ip-tiny=y' .config || ! grep -q '^CONFIG_PACKAGE_ip-full=y' .config; then
+            echo "::warning::检测到 ip-full/ip-tiny 变体冲突，强制改为只选中 ip-full"
+            sed -i -e 's/^CONFIG_PACKAGE_ip-tiny=[ym]$/# CONFIG_PACKAGE_ip-tiny is not set/' \
+                   -e 's/^# CONFIG_PACKAGE_ip-full is not set$/CONFIG_PACKAGE_ip-full=y/' \
+                   -e 's/^CONFIG_PACKAGE_ip-full=[m]$/CONFIG_PACKAGE_ip-full=y/' .config
+            grep -q 'PACKAGE_ip-tiny' .config || echo '# CONFIG_PACKAGE_ip-tiny is not set' >> .config
+            grep -q 'PACKAGE_ip-full' .config || echo 'CONFIG_PACKAGE_ip-full=y' >> .config
+            # 重新收敛一次依赖（ip-full 已=y，wireguard-tools 等的 ip 依赖不会再拉回 ip-tiny）
+            make defconfig
+          fi
+          grep -q '^CONFIG_PACKAGE_ip-full=y' .config \
+            || { echo "::error::ip-full 未选中，打包会缺 ip 工具"; exit 1; }
+          if grep -q '^CONFIG_PACKAGE_ip-tiny=y' .config; then
+            echo "::error::ip-tiny 仍与 ip-full 同时选中，构建会失败，终止"; exit 1
+          fi
+          echo "--- iproute2 变体 ---"
+          grep -E 'PACKAGE_ip-(full|tiny)' .config | head -4
           echo "--- 已生效的设备符号 ---"
           grep "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y" .config
           # 版本号须在 defconfig 之后追加（否则会被 Kconfig 丢弃）。

@@ -3,29 +3,11 @@ name: Build ZWRT Firmware
 on:
   workflow_dispatch:
     inputs:
-      device:
-        description: "机型（默认 SG350H）"
+      devices:
+        description: "机型：可填 1 个或多个，用英文逗号分隔（如 star_sg350h,zte_f7005mv3,zte_g7615 一次编 3 个）。可选：star_sg350h(默认) / zte_zxslc-sr1010 / zte_zxslc-sr1010-max / cmdc_hx5-9salite / zte_f7005mv3 / zte_f7005tv3 / zte_f7015tv3 / zte_f7015uv3b / zte_f7615mv3 / zte_f7615mv30 / zte_f7615uv3b / zte_g7615 / zte_g7615av5 / zte_g7615v2 / zte_g7715v5 / skyworth_sk-d840n / skyworth_sk-d849n-cu"
         required: true
-        type: choice
+        type: string
         default: "star_sg350h"
-        options:
-          - star_sg350h
-          - zte_zxslc-sr1010
-          - zte_zxslc-sr1010-max
-          - cmdc_hx5-9salite
-          - zte_f7005mv3
-          - zte_f7005tv3
-          - zte_f7015tv3
-          - zte_f7015uv3b
-          - zte_f7615mv3
-          - zte_f7615mv30
-          - zte_f7615uv3b
-          - zte_g7615
-          - zte_g7615av5
-          - zte_g7615v2
-          - zte_g7715v5
-          - skyworth_sk-d840n
-          - skyworth_sk-d849n-cu
       config_file:
         description: "配置文件路径"
         required: true
@@ -46,9 +28,32 @@ permissions:
   contents: write
 
 jobs:
+  # 把逗号分隔的机型串解析成 JSON 数组（GitHub 下拉无法多选，故用字符串输入）
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      devices: ${{ steps.parse.outputs.devices }}
+    steps:
+      - name: Parse device list
+        id: parse
+        env:
+          RAW: ${{ inputs.devices || 'star_sg350h' }}
+        run: |
+          set -e
+          JSON=$(printf '%s' "${RAW}" | python3 -c "import sys,json; items=[x.strip() for x in sys.stdin.read().split(',') if x.strip()]; out=[]; [out.append(x) for x in items if x not in out]; print(json.dumps(out or ['star_sg350h'], ensure_ascii=False))")
+          echo "devices=${JSON}" >> "$GITHUB_OUTPUT"
+          echo "=== 本次编译机型（共 $(printf '%s' "$JSON" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)))') 个）：${JSON} ==="
+
   build:
+    needs: setup
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        # 每个机型并行编译，各自发布自己的 Release（tag 带机型，互不覆盖）
+        device: ${{ fromJSON(needs.setup.outputs.devices) }}
     env:
       # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
       CCACHE_COMPILERCHECK: content
@@ -82,7 +87,7 @@ jobs:
       - name: Clone fxfall/ZWRT (next)
         id: zwrt
         env:
-          DEVICE: ${{ inputs.device || 'star_sg350h' }}
+          DEVICE: ${{ matrix.device }}
         run: |
           git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
@@ -102,10 +107,10 @@ jobs:
           path: |
             zwrt/.ccache
             zwrt/dl
-          key: zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          key: zwrt-ccache-${{ matrix.device }}-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-${{ hashFiles('configs/**') }}-
-            zwrt-ccache-${{ inputs.device || 'star_sg350h' }}-
+            zwrt-ccache-${{ matrix.device }}-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-${{ matrix.device }}-
             zwrt-ccache-
 
       # 工具链缓存：只给默认机型 star_sg350h 用，避免多机型各存一份撑满仓库 10GB 配额。
@@ -113,7 +118,7 @@ jobs:
       # 这些目录不走 ccache，是每次编译里约 37 分钟固定成本的大头；缓存后 make 增量复用，二次编译大幅提速。
       # key 用源码短 SHA 隔离：同一提交复用；restore-keys 用机型前缀兜底，源码更新也能恢复旧工具链做增量编译。
       - name: Restore toolchain cache (star_sg350h only)
-        if: ${{ (inputs.device || 'star_sg350h') == 'star_sg350h' }}
+        if: ${{ matrix.device == 'star_sg350h' }}
         uses: actions/cache@v4
         with:
           path: |
@@ -161,7 +166,7 @@ jobs:
 
       - name: Apply .config
         env:
-          DEVICE: ${{ inputs.device || 'star_sg350h' }}
+          DEVICE: ${{ matrix.device }}
           CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
           BUILD_DATE: ${{ steps.zwrt.outputs.date }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}

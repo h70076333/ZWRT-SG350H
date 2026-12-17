@@ -174,11 +174,18 @@ jobs:
           # 会把中文注释里的字节误判为续行符，导致 ".config:N: *** missing separator"。
           # 注释本就对编译无作用，过滤后彻底规避该问题。
           grep -v '^#' "${CONFIG_FILE}" | grep -v '^[[:space:]]*$' > zwrt/.config
-          # 与 VIKINGYFY/OpenWRT-CI 同理：同一 .config 里同时勾选多个设备符号，
-          # 一次 make 就会把所选全部机型的固件一起编出来（不用拆多个 build job）
-          sed -i '/^CONFIG_TARGET_zte_zx279133_DEVICE_/d' zwrt/.config
+          # 与 VIKINGYFY/OpenWRT-CI 同理：启用多机型模式，同一 .config 里逐个勾选
+          # CONFIG_TARGET_DEVICE_<target>_<sub>_DEVICE_<机型>=y，一次 make 就会把所选全部机型的固件一起编出来
+          # （旧写法 CONFIG_TARGET_<target>_<sub>_DEVICE_xxx 是单选 choice，只能选一个，必须清掉）
+          sed -i -e '/^CONFIG_TARGET_zte_zx279133_DEVICE_/d' \
+                 -e '/^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_/d' \
+                 -e '/^CONFIG_TARGET_MULTI_PROFILE=/d' \
+                 -e '/^CONFIG_TARGET_PER_DEVICE_ROOTFS=/d' zwrt/.config
+          echo "CONFIG_TARGET_MULTI_PROFILE=y" >> zwrt/.config
+          # 每机型独立 rootfs：各机型只带自己 profile 的包（WiFi 驱动等），跟单独编译时一致
+          echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y" >> zwrt/.config
           for d in ${DEVICES}; do
-            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${d}=y" >> zwrt/.config
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${d}=y" >> zwrt/.config
           done
           echo "--- 本次机型：${DEVICES}，有效配置 $(wc -l < zwrt/.config) 行 ---"
           if [ "${ENABLE_CCACHE}" = "true" ]; then
@@ -189,12 +196,14 @@ jobs:
           fi
           cd zwrt
           make defconfig
+          grep -q "CONFIG_TARGET_MULTI_PROFILE=y" .config \
+            || { echo "::error::多机型模式 CONFIG_TARGET_MULTI_PROFILE 未生效"; exit 1; }
           for d in ${DEVICES}; do
-            grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${d}=y" .config \
+            grep -q "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_${d}=y" .config \
               || { echo "::error::机型 ${d} 未生效，请检查机型名称"; exit 1; }
           done
           echo "--- 已生效的设备符号 ---"
-          grep "CONFIG_TARGET_zte_zx279133_DEVICE_.*=y" .config
+          grep "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y" .config
           # 版本号须在 defconfig 之后追加（否则会被 Kconfig 丢弃）。
           printf 'CONFIG_VERSION_NUMBER="25.12-v4.0-%s"\n' "${BUILD_DATE}" >> .config
           grep -q '^CONFIG_VERSION_NUMBER="25.12-v4.0-'"${BUILD_DATE}"'"' .config \

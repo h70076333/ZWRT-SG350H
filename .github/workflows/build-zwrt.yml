@@ -141,15 +141,6 @@ jobs:
             echo 'src-git ghboost https://github.com/wzdddyy/luci-app-ghboost.git' >> feeds.conf.default
           cat feeds.conf.default
 
-          # NPU 行为审计：上游默认 /etc/config/zte_audit 的 enabled=0（装了但不跑），
-          # 这里改成 1，让勾选了 luci-app-zte-audit 的固件开机即默认开启审计。
-          if [ -f package/zte/zte-audit/files/zte_audit.config ]; then
-            sed -i "s/option enabled '0'/option enabled '1'/" package/zte/zte-audit/files/zte_audit.config
-            grep -n "option enabled" package/zte/zte-audit/files/zte_audit.config
-          else
-            echo "::warning::未找到 zte-audit 默认配置，审计开启注入跳过（上游可能已变更路径）"
-          fi
-
       - name: Update & install feeds
         working-directory: zwrt
         run: |

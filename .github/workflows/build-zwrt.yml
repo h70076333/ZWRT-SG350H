@@ -109,6 +109,20 @@ jobs:
           echo "display=${DISPLAY}" >> "$GITHUB_OUTPUT"
           echo "rev=${REV}" >> "$GITHUB_OUTPUT"
 
+      - name: Fix ZTE ONU header layout leak
+        working-directory: zwrt
+        run: |
+          # 上游 cmdc_dcmg150.mk 里全局赋值 ZTE_ONU_HEADER_LAYOUT := dcmg150，
+          # 而 SG350H 的设备定义在 pon-onus.mk（先于 boards/community/*.mk 加载），
+          # 导致 SG350H 镜像也按 DCMG150 布局生成 kernel slot header：
+          # 0x10c=0、0x14c=1，sysupgrade 校验报
+          # "invalid ZTE ONU kernel-slot header flags (1/0)" 并拒绝刷入。
+          # 改成按当前设备名判断，只有 DCMG150 走 dcmg150 布局。
+          sed -i \
+            -e 's/$(if $(filter dcmg150,$(ZTE_ONU_HEADER_LAYOUT)),--header-layout dcmg150)/$(if $(filter cmdc_dcmg150,$(DEVICE_NAME)),--header-layout dcmg150)/g' \
+            target/linux/zte/image/Makefile
+          grep -n 'header-layout' target/linux/zte/image/Makefile
+
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: Restore ccache & dl cache
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}

@@ -450,8 +450,10 @@ jobs:
               if has_pkg luci-app-zte-iptv; then
                 echo "- **ZTE IPTV**（内置）：二层桥接 / 组播代理 / MSD 转单播，LuCI「服务 → ZTE IPTV」"
               fi
-              if has_pkg luci-app-zte-mesh; then
-                echo "- **ZTE Mesh**（内置）：统一 Wi-Fi Mesh 控制器，zte-meshd 自动带出，LuCI「服务 → ZTE Mesh」"
+              if has_pkg luci-app-zmesh; then
+                echo "- **ZMesh**（内置）：硬件无关模块化 Wi-Fi Mesh 控制器，zmeshd（内置 easymesh/zte_oem 等协议）+ zmesh-ctl 自动带出，LuCI「服务 → ZMesh」"
+              elif has_pkg luci-app-zte-mesh; then
+                echo "- **ZTE Mesh**（旧版）：统一 Wi-Fi Mesh 控制器，zte-meshd 自动带出，LuCI「服务 → ZTE Mesh」"
               fi
               if has_pkg luci-app-zte-fttr; then
                 echo "- **ZTE FTTR**（选装）：FTTR 光链路管理，zte-fttrd 自动带出"

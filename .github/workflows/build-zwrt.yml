@@ -165,7 +165,7 @@ jobs:
           grep -q 'src-git ghboost' feeds.conf.default 2>/dev/null || \
             echo 'src-git ghboost https://github.com/wzdddyy/luci-app-ghboost.git' >> feeds.conf.default
           grep -q 'src-git kenzo' feeds.conf.default 2>/dev/null || \
-            echo 'src-git kenzo https://github.com/h70076000/openwrt-packages' >>feeds.conf.default
+            echo 'src-git kenzo https://github.com/h70076000/openwrt-packages.git' >>feeds.conf.default
           cat feeds.conf.default
 
       - name: Update & install feeds
